@@ -1,10 +1,12 @@
 package account
 
 import (
+	"context"
 	"sync"
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/utils"
 
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
@@ -22,8 +24,10 @@ func (a *Account) AsAccount() (protocol.Account, error) {
 }
 
 type MemoryAccount struct {
-	Auth string
-	VR   net.Port
+	Ctx    context.Context
+	Cancel context.CancelFunc
+	Auth   string
+	VR     net.Port
 }
 
 func (a *MemoryAccount) Equals(other protocol.Account) bool {
@@ -40,9 +44,9 @@ func (a *MemoryAccount) ToProto() proto.Message {
 }
 
 type Validator struct {
-	users  sync.Map // auth -> *protocol.MemoryUser
-	ids    sync.Map
-	emails sync.Map // email -> auth, so removing a user does not scan all users
+	users  utils.TypedSyncMap[string, *protocol.MemoryUser]
+	ids    utils.TypedSyncMap[uuid.UUID, *protocol.MemoryUser]
+	emails utils.TypedSyncMap[string, string] // email -> auth, so removing a user does not scan all users
 	mu     sync.Mutex
 }
 
@@ -52,10 +56,12 @@ func NewValidator() *Validator {
 
 func (v *Validator) Add(user *protocol.MemoryUser) (err error) {
 	v.mu.Lock()
-	auth := user.Account.(*MemoryAccount).Auth
+	a := user.Account.(*MemoryAccount)
+	a.Ctx, a.Cancel = context.WithCancel(context.Background())
+	auth := a.Auth
 	if user.Email != "" {
-		if old, ok := v.emails.Load(user.Email); ok && old.(string) != auth {
-			v.delAuth(old.(string), user.Email)
+		if old, ok := v.emails.Load(user.Email); ok && old != auth {
+			v.delAuth(old, user.Email)
 		}
 		v.emails.Store(user.Email, auth)
 	}
@@ -76,7 +82,7 @@ func (v *Validator) DelByEmail(email string) (err error) {
 			v.delAuth(user.Account.(*MemoryAccount).Auth, email)
 		}
 	} else if auth, ok := v.emails.LoadAndDelete(email); ok {
-		v.delAuth(auth.(string), email)
+		v.delAuth(auth, email)
 	}
 	v.mu.Unlock()
 	return
@@ -85,14 +91,15 @@ func (v *Validator) DelByEmail(email string) (err error) {
 // delAuth removes auth only if it still belongs to email. The caller holds v.mu.
 func (v *Validator) delAuth(auth string, email string) {
 	value, ok := v.users.Load(auth)
-	if !ok || value.(*protocol.MemoryUser).Email != email {
+	if !ok || value.Email != email {
 		return
 	}
+	value.Account.(*MemoryAccount).Cancel()
 	v.users.Delete(auth)
 	if id, err := uuid.Parse(auth); err == nil {
 		id[6] = 0
 		id[7] = 0
-		if value, ok := v.ids.Load(id); ok && value.(*protocol.MemoryUser).Email == email {
+		if value, ok := v.ids.Load(id); ok && value.Email == email {
 			v.ids.Delete(id)
 		}
 	}
@@ -102,13 +109,15 @@ func (v *Validator) Get(auth string) (user *protocol.MemoryUser) {
 	if id, err := uuid.Parse(auth); err == nil {
 		if user = v.GetByID(id); user != nil {
 			VR := net.PortFromBytes(id[6:8])
-			if user.Account.(*MemoryAccount).VR != VR {
+			if orig := user.Account.(*MemoryAccount); orig.VR != VR {
 				user = &protocol.MemoryUser{
 					Email: user.Email,
 					Level: user.Level,
 					Account: &MemoryAccount{
-						Auth: auth,
-						VR:   VR,
+						Auth:   auth,
+						Ctx:    orig.Ctx,
+						Cancel: orig.Cancel,
+						VR:     VR,
 					},
 				}
 			}
@@ -116,7 +125,7 @@ func (v *Validator) Get(auth string) (user *protocol.MemoryUser) {
 		return
 	}
 	if value, ok := v.users.Load(auth); ok {
-		user = value.(*protocol.MemoryUser)
+		user = value
 	}
 	return
 }
@@ -125,7 +134,7 @@ func (v *Validator) GetByID(id uuid.UUID) (user *protocol.MemoryUser) {
 	id[6] = 0
 	id[7] = 0
 	if value, ok := v.ids.Load(id); ok {
-		user = value.(*protocol.MemoryUser)
+		user = value
 	}
 	return
 }
@@ -133,15 +142,15 @@ func (v *Validator) GetByID(id uuid.UUID) (user *protocol.MemoryUser) {
 func (v *Validator) GetByEmail(email string) (user *protocol.MemoryUser) {
 	if email != "" {
 		if auth, ok := v.emails.Load(email); ok {
-			if value, ok := v.users.Load(auth); ok && value.(*protocol.MemoryUser).Email == email {
-				user = value.(*protocol.MemoryUser)
+			if value, ok := v.users.Load(auth); ok && value.Email == email {
+				user = value
 			}
 		}
 		return
 	}
-	v.users.Range(func(key, value any) bool {
-		if value.(*protocol.MemoryUser).Email == email {
-			user = value.(*protocol.MemoryUser)
+	v.users.Range(func(key string, value *protocol.MemoryUser) bool {
+		if value.Email == email {
+			user = value
 			return false
 		}
 		return true
@@ -150,15 +159,15 @@ func (v *Validator) GetByEmail(email string) (user *protocol.MemoryUser) {
 }
 
 func (v *Validator) GetAll() (users []*protocol.MemoryUser) {
-	v.users.Range(func(key, value any) bool {
-		users = append(users, value.(*protocol.MemoryUser))
+	v.users.Range(func(key string, value *protocol.MemoryUser) bool {
+		users = append(users, value)
 		return true
 	})
 	return
 }
 
 func (v *Validator) GetCount() (count int64) {
-	v.users.Range(func(key, value any) bool {
+	v.users.Range(func(key string, value *protocol.MemoryUser) bool {
 		count++
 		return true
 	})
@@ -166,7 +175,7 @@ func (v *Validator) GetCount() (count int64) {
 }
 
 func (v *Validator) NotEmpty() (not_empty bool) {
-	v.users.Range(func(key, value any) bool {
+	v.users.Range(func(key string, value *protocol.MemoryUser) bool {
 		not_empty = true
 		return false
 	})

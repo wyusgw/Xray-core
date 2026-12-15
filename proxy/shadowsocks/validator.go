@@ -1,6 +1,7 @@
 package shadowsocks
 
 import (
+	"context"
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -64,6 +65,9 @@ func (v *Validator) Add(u *protocol.MemoryUser) error {
 
 	v.initializeIfNeeded()
 
+	if account.Ctx == nil || account.Ctx.Err() != nil {
+		account.Ctx, account.Cancel = context.WithCancel(context.Background())
+	}
 	v.userPos[u] = len(v.users)
 	v.users = append(v.users, u)
 	v.useKey(u, 1)
@@ -148,6 +152,7 @@ func (v *Validator) Del(email string) error {
 	if idx, ok := v.userPos[user]; ok {
 		v.removeAt(idx)
 	}
+	user.Account.(*MemoryAccount).Cancel()
 	delete(v.emailIndex, email)
 	v.useKey(user, -1)
 	v.retire(user, time.Now())
@@ -213,6 +218,11 @@ func (v *Validator) UpdateUser(email string, newUser *protocol.MemoryUser) error
 		return errors.New("User ", email, " not found.")
 	}
 
+	if oldUser.Account != newUser.Account {
+		oldUser.Account.(*MemoryAccount).Cancel()
+		account := newUser.Account.(*MemoryAccount)
+		account.Ctx, account.Cancel = context.WithCancel(context.Background())
+	}
 	if idx, ok := v.userPos[oldUser]; ok {
 		v.users[idx] = newUser
 		delete(v.userPos, oldUser)
