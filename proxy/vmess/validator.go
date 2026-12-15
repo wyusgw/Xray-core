@@ -1,6 +1,7 @@
 package vmess
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"hash/crc64"
@@ -43,6 +44,7 @@ func (v *TimedUserValidator) Add(u *protocol.MemoryUser) error {
 	if !ok {
 		return errors.New("account type is incorrect")
 	}
+	account.Ctx, account.Cancel = context.WithCancel(context.Background())
 
 	v.users = append(v.users, u)
 	if u.Email != "" {
@@ -105,6 +107,7 @@ func (v *TimedUserValidator) Remove(email string) bool {
 	var cmdkeyfl [16]byte
 	copy(cmdkeyfl[:], v.users[idx].Account.(*MemoryAccount).ID.CmdKey())
 	v.aeadDecoderHolder.RemoveUser(cmdkeyfl)
+	v.users[idx].Account.(*MemoryAccount).Cancel()
 	delete(v.byEmail, email)
 
 	last := len(v.users) - 1

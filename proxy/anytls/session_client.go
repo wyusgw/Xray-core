@@ -130,6 +130,10 @@ func (s *session) openStream(ctx context.Context, target net.Destination, link *
 	st := newStream(sid, link)
 	st.isUDP = target.Network == net.Network_UDP
 	st.udpTarget = target
+	if st.isUDP {
+		st.udpIsConnect = true
+		st.uotRequest = &uot.Request{IsConnect: true, Destination: singbridge.ToSocksaddr(target)}
+	}
 	waitForSynAck := sid >= 2 && s.peerVersion >= 2
 	s.streamsMu.Lock()
 	s.streams[st.sid] = st
@@ -197,10 +201,7 @@ func (s *session) openStream(ctx context.Context, target net.Destination, link *
 
 	if target.Network == net.Network_UDP {
 		reqBuf := buf.New()
-		err := uot.WriteRequest(reqBuf, uot.Request{
-			IsConnect:   true,
-			Destination: singbridge.ToSocksaddr(target),
-		})
+		err := uot.WriteRequest(reqBuf, *st.uotRequest)
 		if err != nil {
 			reqBuf.Release()
 			s.finishStream(sid, err)
@@ -223,7 +224,9 @@ func (s *session) openStream(ctx context.Context, target net.Destination, link *
 
 func (st *stream) pumpUplink(s *session) {
 	defer func() {
-		_ = s.sendFrame(newFrame(cmdFIN, st.sid))
+		if !s.isClosed() {
+			_ = s.sendFrame(newFrame(cmdFIN, st.sid))
+		}
 		s.finishStream(st.sid, nil)
 	}()
 	for {
@@ -250,7 +253,6 @@ func (st *stream) pumpUplink(s *session) {
 		}
 		if sendErr != nil {
 			errors.LogDebug(context.Background(), "anytls: writePacketWithPadding error=", sendErr)
-			_ = s.sendFrame(newFrame(cmdFIN, st.sid))
 			s.close(sendErr)
 			return
 		}

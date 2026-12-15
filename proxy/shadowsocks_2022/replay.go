@@ -83,8 +83,6 @@ type ServerUDPSession struct {
 	UserPSK    []byte
 	LastActive atomic.Int64 // Unix timestamp in seconds
 
-	userHash [AESBlockSize]byte
-
 	clientBodyCipher cipher.AEAD
 
 	ServerSessionID   uint64
@@ -99,28 +97,30 @@ type ServerUDPSession struct {
 	currentConn atomic.Value // stores stat.Connection
 }
 
-func (s *ServerUDPSession) sessionUser() (*protocol.MemoryUser, []byte, [AESBlockSize]byte) {
-	s.Lock()
-	defer s.Unlock()
-	return s.User, s.UserPSK, s.userHash
-}
-
 func (s *ServerUDPSession) CheckPacketID(packetID uint64) bool {
 	s.Lock()
 	defer s.Unlock()
-	if s.Window == nil {
-		s.Window = new(SlidingWindow)
-	}
 	return s.Window.Check(packetID)
 }
 
-func (s *ServerUDPSession) AddPacketID(packetID uint64) {
+func (s *ServerUDPSession) Commit(packetID uint64, bodyAead cipher.AEAD, user *protocol.MemoryUser, userPSK []byte) bool {
 	s.Lock()
 	defer s.Unlock()
-	if s.Window == nil {
-		s.Window = new(SlidingWindow)
+	if s.User != nil && user != nil && s.User != user {
+		return false
 	}
-	s.Window.Add(packetID)
+	if !s.Window.CheckAndAdd(packetID) {
+		return false
+	}
+	if s.clientBodyCipher == nil && bodyAead != nil {
+		s.clientBodyCipher = bodyAead
+	}
+	if s.User == nil && user != nil {
+		s.User = user
+		s.UserPSK = userPSK
+	}
+	s.LastActive.Store(time.Now().Unix())
+	return true
 }
 
 type UDPSessionManager struct {
@@ -131,9 +131,16 @@ type UDPSessionManager struct {
 
 func NewUDPSessionManager(timeout time.Duration) *UDPSessionManager {
 	return &UDPSessionManager{
-		sessions: utils.NewTypedSyncMap[uint64, *ServerUDPSession](),
+		sessions: &utils.TypedSyncMap[uint64, *ServerUDPSession]{},
 		timeout:  timeout,
 	}
+}
+
+func (m *UDPSessionManager) Get(sessionID uint64) *ServerUDPSession {
+	if s, ok := m.sessions.Load(sessionID); ok {
+		return s
+	}
+	return nil
 }
 
 func (m *UDPSessionManager) GetOrCreate(sessionID uint64) *ServerUDPSession {
@@ -145,6 +152,7 @@ func (m *UDPSessionManager) GetOrCreate(sessionID uint64) *ServerUDPSession {
 
 	s := &ServerUDPSession{
 		SessionID: sessionID,
+		Window:    new(SlidingWindow),
 		manager:   m,
 	}
 	s.LastActive.Store(now)
@@ -155,44 +163,13 @@ func (m *UDPSessionManager) GetOrCreate(sessionID uint64) *ServerUDPSession {
 		return actual
 	}
 
-	m.maybeCleanup(now)
-	return s
-}
-
-// The ID is unauthenticated: call Store only after the packet decrypts.
-func (m *UDPSessionManager) Lookup(sessionID uint64) (s *ServerUDPSession, stored bool) {
-	now := time.Now().Unix()
-	if s, ok := m.sessions.Load(sessionID); ok {
-		s.LastActive.Store(now)
-		return s, true
-	}
-	s = &ServerUDPSession{
-		SessionID: sessionID,
-		manager:   m,
-	}
-	s.LastActive.Store(now)
-	return s, false
-}
-
-// If stored concurrently, the stored session wins and is returned.
-func (m *UDPSessionManager) Store(s *ServerUDPSession, packetID uint64) *ServerUDPSession {
-	now := time.Now().Unix()
-	actual, loaded := m.sessions.LoadOrStore(s.SessionID, s)
-	if loaded {
-		actual.LastActive.Store(now)
-		actual.AddPacketID(packetID)
-		return actual
-	}
-	m.maybeCleanup(now)
-	return s
-}
-
-func (m *UDPSessionManager) maybeCleanup(now int64) {
 	// Trigger cleanup if at least 30 seconds have passed since last cleanup
 	last := m.lastClean.Load()
 	if now-last > 30 && m.lastClean.CompareAndSwap(last, now) {
 		go m.cleanup(now)
 	}
+
+	return s
 }
 
 func (m *UDPSessionManager) cleanup(now int64) {
@@ -202,7 +179,7 @@ func (m *UDPSessionManager) cleanup(now int64) {
 	}
 	m.sessions.Range(func(k uint64, v *ServerUDPSession) bool {
 		if now-v.LastActive.Load() > timeoutSec {
-			m.sessions.CompareAndDelete(k, v)
+			m.sessions.Delete(k)
 			v.Close()
 		}
 		return true

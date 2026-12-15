@@ -53,7 +53,7 @@ func (w countingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 func (countingWriter) Close() error { return nil }
 
 func TestUDPSessionEndsOnRemove(t *testing.T) {
-	s := &Server{validator: new(Validator), policyManager: policy.DefaultManager{}, cone: true}
+	s := &Server{validator: new(Validator), policyManager: policy.DefaultManager{}}
 	u := testUser(1)
 	common.Must(s.AddUser(context.Background(), u))
 
